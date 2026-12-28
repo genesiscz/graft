@@ -1,6 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { realpathSync } from "node:fs";
+
+/** The path behind symlinks: a shell's $HOME and a process's cwd can spell one folder two ways. */
+function canonical(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
 
 /**
  * Why `trail init` won't set up `dir`, or null when it will. Only the home
@@ -8,7 +18,7 @@ import { resolve } from "node:path";
  * and said to commit, though nobody shares learnings for a whole home folder.
  */
 export function homeFolderRefusal(dir: string, home: string = homedir()): string | null {
-  if (resolve(dir) !== resolve(home)) return null;
+  if (canonical(dir) !== canonical(home)) return null;
   return "✗ ~ is your home folder, not a repo.\n  cd into the repo you want to set up, then run trail init again.";
 }
 

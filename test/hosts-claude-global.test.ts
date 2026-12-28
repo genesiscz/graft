@@ -165,6 +165,10 @@ test("a user's wrapper around graft's hook keeps its event; graft adds no second
       PostToolUse: [{ matcher: 'Write|Edit|MultiEdit', ...gate('post-edit') }, { matcher: 'Bash|Read', ...gate('tool-savings') }],
       UserPromptSubmit: [gate('prompt')],
       Stop: [gate('stop')],
+      // The events upstream added since, whose own blocks end in `|| exit 0`.
+      PreToolUse: [{ matcher: 'Write|Edit|MultiEdit', ...gate('pre-edit') }, { matcher: 'Bash', ...gate('pre-bash') }],
+      PostToolUseFailure: [{ matcher: 'Bash', ...gate('post-bash-fail') }],
+      SessionEnd: [gate('session-end')],
     },
   }, null, 2));
 
@@ -176,6 +180,9 @@ test("a user's wrapper around graft's hook keeps its event; graft adds no second
   assert.deepEqual(cmds('UserPromptSubmit').length, 1, 'the wrapper alone');
   assert.deepEqual(cmds('Stop').length, 1);
   assert.equal(cmds('PostToolUse').length, 2);
+  for (const event of ['PreToolUse', 'PostToolUseFailure', 'SessionEnd']) {
+    assert.ok(cmds(event).every((c) => c.includes('graft-hooks-gate.sh')), `${event}: the wrapper alone`);
+  }
   assert.ok(cmds('PostToolUse').every((c) => c.includes('graft-hooks-gate.sh')));
   // Negative control: the one event nothing wraps still gets graft's own entry.
   assert.equal(cmds('SessionStart').length, 1);

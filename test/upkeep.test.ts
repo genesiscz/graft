@@ -1,3 +1,5 @@
+import { homeFolderRefusal } from '../src/init-guard.js';
+import { symlinkSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
@@ -399,4 +401,13 @@ test("a real repository under the same home still refreshes (#829)", () => {
   const refreshed = reconcileWiring(repo, "9.9.9", { rewrite: () => { rewrote++; }, home });
   assert.ok(refreshed, "the guard is positional: only ~ itself is refused");
   assert.equal(rewrote, 1, "and the refresh really ran");
+});
+
+test('the home folder is refused through a symlink to it', { skip: process.platform === 'win32' }, () => {
+  const home = tmpRepo('upkeep-linked-home');
+  const link = join(tmpRepo('upkeep-link'), 'me');
+  symlinkSync(home, link);
+  assert.match(homeFolderRefusal(link, home) ?? '', /your home folder/);
+  assert.match(homeFolderRefusal(home, link) ?? '', /your home folder/);
+  assert.equal(homeFolderRefusal(tmpRepo('upkeep-other'), home), null);
 });
