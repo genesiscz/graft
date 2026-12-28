@@ -8,14 +8,14 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BRAND_ENV } from '../src/brand.js';
 import { mergeGraftHooks, mergeGraftSettings, mergeTrailLocal, mergeTrailShared } from '../src/claude/settings-merge.js';
 import { installCodexHooks } from '../src/hosts/codex-hooks.js';
-import { handlePrompt, PROMPT_BUDGET_MS, promptAskTimeout } from '../src/claude/prompt-hook.js';
+import { BIG_GRAPH_BUDGET_MS, handlePrompt, PROMPT_BUDGET_MS, promptAskTimeout, promptBudget } from '../src/claude/prompt-hook.js';
 import { writeNote } from '../src/notes/notes.js';
 import { tmpRepo } from './helpers.js';
 import { timeBar } from './machine-speed.js';
@@ -163,6 +163,24 @@ test('the default budget holds a never-answering ask to a few seconds, whatever 
     assert.match(JSON.parse(out).hookSpecificOutput.additionalContext, /Promote to prod/);
   } finally {
     delete process.env.GRAFT_TEST_CLI;
+  }
+});
+
+test('a big graph gets a longer prompt budget, still inside the installed 15 s, and the variable wins over both', () => {
+  const dir = tmpRepo();
+  assert.equal(promptBudget(dir), PROMPT_BUDGET_MS, 'no graph at all');
+  mkdirSync(join(dir, 'graft', '.graph'), { recursive: true });
+  const wiring = join(dir, 'graft', '.graph', 'wiring.json');
+  writeFileSync(wiring, '{}');
+  assert.equal(promptBudget(dir), PROMPT_BUDGET_MS);
+  truncateSync(wiring, 51 * 1024 * 1024);
+  assert.equal(promptBudget(dir), BIG_GRAPH_BUDGET_MS);
+  assert.ok(BIG_GRAPH_BUDGET_MS < EXPECTED.UserPromptSubmit[0]! * 1000);
+  process.env.GRAFT_PROMPT_BUDGET_MS = '1500';
+  try {
+    assert.equal(promptBudget(dir), 1500);
+  } finally {
+    delete process.env.GRAFT_PROMPT_BUDGET_MS;
   }
 });
 

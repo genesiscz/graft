@@ -6,6 +6,11 @@
   `--no-refresh` where a map exists, the edit hook counts drift in process, and the
   detached end-of-turn sync owns every rebuild. It runs after every turn and probes
   for drift the agent did not cause (a branch switch, an editor save).
+- **A big repo's prompt gets its answer.** Where the graph file is over 50 MB the prompt
+  hook has 8 seconds instead of 4: the ask was cut off there on most prompts, so the
+  person waited and got nothing. `GRAFT_PROMPT_BUDGET_MS` sets it.
+- **`npm test` can't touch your own setup.** The run has a home of its own, and leaves
+  out the variables of the coding agent it was started from.
 - **A build lock is free the moment its owner is dead.** A first build started by a
   query hands the lock to the build's process, so it is not taken for abandoned.
 - **Hooks write nothing in a repo nobody set up.** A repo with no graph, no
@@ -17,7 +22,8 @@
   upkeep add no second copy.
 - **`graft init --layout repo|global` and `--ignore gitignore|exclude|none`**
   (`GRAFT_IGNORE`).
-- **Depth-tier files parse across worker threads** (`GRAFT_PARSE_WORKERS`, default 8),
+- **Depth-tier files parse across worker threads** (`GRAFT_PARSE_WORKERS`, default 8,
+  or 4 on a machine with under 32 GB),
   with the same graph as a serial build. The ask re-rank runs over a CSR adjacency.
 
 ## 0.33.0

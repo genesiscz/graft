@@ -8,11 +8,12 @@
  * Only the depth tier goes through the pool. The breadth tier and containers
  * (`.vue` and friends) are a small minority and stay on the caller's thread.
  *
- * Gated by `GRAFT_PARSE_WORKERS` (default 8; `0` or `1` = serial). Below
+ * Gated by `GRAFT_PARSE_WORKERS` (default 8, or 4 under 32 GB of memory; `0` or `1` = serial). Below
  * `MIN_FILES_FOR_POOL` the pool never spawns: loading grammars in each worker costs
  * real time, and a small job would only get slower. That threshold also keeps the
  * pool out of the test suite's small fixture repos.
  */
+import { totalmem } from "node:os";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
@@ -45,11 +46,15 @@ export interface ParseOutcome {
  * costs more than the parse itself would. */
 export const MIN_FILES_FOR_POOL = 64;
 
+/** Each worker holds its own grammars and results: on a 13.5k-file repo four of them took
+ * the build's peak from 3.9 to 5.0 GB, eight to 5.8 GB. A laptop with less memory gets fewer. */
+const DEFAULT_WORKERS = totalmem() >= 32 * 1024 ** 3 ? 8 : 4;
+
 function workerCount(): number {
   const env = process.env.GRAFT_PARSE_WORKERS;
-  if (env === undefined || env === "") return 8;
+  if (env === undefined || env === "") return DEFAULT_WORKERS;
   const n = Number(env);
-  if (!Number.isFinite(n) || n < 0) return 8;
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_WORKERS;
   return Math.floor(n);
 }
 

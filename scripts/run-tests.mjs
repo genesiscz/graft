@@ -11,7 +11,7 @@
  * Enumerating the files here instead means `npm test` behaves identically in
  * cmd.exe, PowerShell, bash and CI, on any supported Node.
  */
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
@@ -64,6 +64,18 @@ if (rawConcurrency !== undefined && rawConcurrency !== "") {
 const runTmp = mkdtempSync(join(tmpdir(), "trail-test-run-"));
 const tmpEnv = { TMPDIR: runTmp, TEMP: runTmp, TMP: runTmp };
 
+// The suite runs the real `graft init`, which retracts every host it was not asked
+// for, at the user level too. A test that forgets its own scratch home would take the
+// hooks and the MCP entry of whoever runs the suite, so the run has a home of its own.
+const runHome = join(runTmp, "home");
+mkdirSync(runHome);
+const homeEnv = { HOME: runHome, USERPROFILE: runHome };
+
+// Started from inside a coding agent, the run inherits that session's variables, and
+// tests about who is asking (a person, an agent, a script) read them as their own.
+const HOST_VARS = /^(?:CLAUDE|CODEX|CURSOR|COPILOT|CMUX|GRAFT|TRAIL)(?:_|CODE$)|^NODE_ENV$/;
+const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !HOST_VARS.test(k)));
+
 // A graft repo moves to trail when a session opens on a machine with the trail
 // command, so a contributor who has trail installed would see test repos move.
 // Off for the run; the tests of the move turn it back on.
@@ -72,7 +84,7 @@ const tmpEnv = { TMPDIR: runTmp, TEMP: runTmp, TMP: runTmp };
 const result = spawnSync(process.execPath, ["--import", "tsx", "--test", ...concurrencyArgs, ...files], {
   cwd: repoRoot,
   stdio: "inherit",
-  env: { ...process.env, ...gitEnv, ...tmpEnv, GRAFT_NO_TRAIL_SWITCH: "1", CI: process.env.CI || "1" },
+  env: { ...baseEnv, ...gitEnv, ...tmpEnv, ...homeEnv, GRAFT_NO_TRAIL_SWITCH: "1", CI: process.env.CI || "1" },
 });
 try {
   rmSync(runTmp, { recursive: true, force: true });

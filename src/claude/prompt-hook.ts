@@ -9,7 +9,7 @@
  * answers it also brings the learnings that touch the files its hits point into,
  * the teammates' branches on the same code, and the retrieval pack.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { brand, tag } from '../brand.js';
@@ -47,6 +47,24 @@ export const MIN_CUE_CHARS = 3;
  * ask took 13 s at p95 before this (the lab, on main).
  */
 export const PROMPT_BUDGET_MS = 4000;
+/**
+ * The same limit where the graph file is over BIG_GRAPH_BYTES. Reading a graph that size
+ * takes most of 4 s by itself (166 MB, 140k nodes: 2.9 to 4.3 s on a busy laptop), so the
+ * ask was cut off on most prompts: the person waited the whole budget and got nothing.
+ */
+export const BIG_GRAPH_BUDGET_MS = 8000;
+const BIG_GRAPH_BYTES = 50 * 1024 * 1024;
+
+/** The prompt hook's budget in `dir`: `GRAFT_PROMPT_BUDGET_MS` when set, else by the size of its graph. */
+export function promptBudget(dir: string): number {
+  const own = Number(process.env.GRAFT_PROMPT_BUDGET_MS);
+  if (Number.isFinite(own) && own > 0) return own;
+  try {
+    return statSync(wiringPath(resolveContextDir(dir))).size > BIG_GRAPH_BYTES ? BIG_GRAPH_BUDGET_MS : PROMPT_BUDGET_MS;
+  } catch {
+    return PROMPT_BUDGET_MS;
+  }
+}
 /** Kept back after the ask for the hook's own work: format, write the session, emit. */
 const AFTER_ASK_MS = 250;
 /** An ask with less time than this left isn't started: it would only be cut off. */
@@ -256,7 +274,7 @@ export function promptWords(raw: unknown): string {
 }
 
 /**
- * UserPromptSubmit. Ends inside `budgetMs` (PROMPT_BUDGET_MS by default): the
+ * UserPromptSubmit. Ends inside `budgetMs` (promptBudget by default): the
  * learned-skills part first (its own 400 ms deadline), then the learnings
  * matched by their words, then the graph ask in what is left; whatever was
  * found goes out in one object even when the ask is cut. A skills block (a
@@ -269,7 +287,7 @@ export function promptWords(raw: unknown): string {
 export async function handlePrompt(input: any, dir: string, opts: { budgetMs?: number } = {}): Promise<void> {
   // Background completion notices are machine events, not user queries: no skills answer, no ask (#551).
   if (String(input?.prompt ?? '').trimStart().startsWith('<task-notification>')) return;
-  const deadline = Date.now() + (opts.budgetMs ?? PROMPT_BUDGET_MS);
+  const deadline = Date.now() + (opts.budgetMs ?? promptBudget(dir));
   // `/name` for one of the repo's skills is a run of it; the name only goes.
   recordSkillUse(skillOfPrompt(input?.prompt), input, dir);
   // A prompt naming the teammate or branch an overlap warning named: the person acted on it.
