@@ -218,8 +218,8 @@ test('a refresh never treats the home directory as a repo', () => {
   const home = tmpRepo('upkeep-home');
   mkdirSync(join(home, '.claude', 'helpers'), { recursive: true });
   writeFileSync(join(home, '.claude', 'helpers', 'graft-hooks.cjs'), '// user-level shim');
-  const saved = process.env.HOME;
-  process.env.HOME = home;
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  Object.assign(process.env, { HOME: home, USERPROFILE: home }); // os.homedir() reads USERPROFILE on Windows
   try {
     let rewrites = 0;
     const r = reconcileWiring(home, '2.0.0', { rewrite: () => { rewrites++; } });
@@ -234,7 +234,9 @@ test('a refresh never treats the home directory as a repo', () => {
     reconcileWiring(repo, '2.0.0', { rewrite: () => { rewrites++; } });
     assert.equal(rewrites, 1);
   } finally {
-    process.env.HOME = saved;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
   }
 });
 
