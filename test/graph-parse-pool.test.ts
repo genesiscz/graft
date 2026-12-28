@@ -13,9 +13,17 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildGraph } from "../src/graph/build.js";
-import { MIN_FILES_FOR_POOL, loaderExecArgv, poolEnabled, parseInPool } from "../src/graph/parse-pool.js";
+import type * as Build from "../src/graph/build.js";
+import type * as Pool from "../src/graph/parse-pool.js";
 import { readGraph, wiringPath } from "../src/graph/write.js";
+
+// Node 20 runs no loader inside a worker, so a worker cannot start from the TypeScript
+// source there: every job would come back unrun and be parsed on the caller's thread, and
+// "the same graph" would compare two serial builds. Use the built files on it (CI is Node
+// 20, and `npm ci` builds them).
+const from = Number(process.versions.node.split(".")[0]) < 22 ? "../dist" : "../src";
+const { buildGraph } = (await import(`${from}/graph/build.js`)) as typeof Build;
+const { MIN_FILES_FOR_POOL, loaderExecArgv, poolEnabled, parseInPool } = (await import(`${from}/graph/parse-pool.js`)) as typeof Pool;
 
 /** A repo of `n` TypeScript files, each with a function that calls the next one, so
  * the graph carries real cross-file edges rather than isolated nodes. Deliberately
@@ -33,11 +41,12 @@ function repo(n: number): string {
   return d;
 }
 
-function withWorkers<T>(value: string, fn: () => T): T {
+/** Awaits `fn` before it restores the variable: a build reads it long after its first await. */
+async function withWorkers<T>(value: string, fn: () => T | Promise<T>): Promise<T> {
   const previous = process.env.GRAFT_PARSE_WORKERS;
   process.env.GRAFT_PARSE_WORKERS = value;
   try {
-    return fn();
+    return await fn();
   } finally {
     if (previous === undefined) delete process.env.GRAFT_PARSE_WORKERS;
     else process.env.GRAFT_PARSE_WORKERS = previous;
@@ -72,24 +81,31 @@ test("loaderExecArgv keeps loaders and drops flags a worker would refuse", () =>
   assert.deepEqual(loaderExecArgv(["--import"]), ["--import"]);
 });
 
-test("poolEnabled: off below the threshold, off when the env var disables it", () => {
-  withWorkers("8", () => {
+test("poolEnabled: off below the threshold, off when the env var disables it", async () => {
+  await withWorkers("8", () => {
     assert.equal(poolEnabled(MIN_FILES_FOR_POOL - 1), false, "a small job never pays for threads");
     assert.equal(poolEnabled(MIN_FILES_FOR_POOL), true);
   });
   // The escape hatch has to actually work, or there is no way back to the old path.
   for (const off of ["0", "1"]) {
-    withWorkers(off, () => assert.equal(poolEnabled(10_000), false, `GRAFT_PARSE_WORKERS=${off} must be serial`));
+    await withWorkers(off, () => assert.equal(poolEnabled(10_000), false, `GRAFT_PARSE_WORKERS=${off} must be serial`));
   }
   // Nonsense must not silently disable parallelism, nor crash.
-  withWorkers("banana", () => assert.equal(poolEnabled(10_000), true, "an unparseable value falls back to the default"));
+  await withWorkers("banana", () => assert.equal(poolEnabled(10_000), true, "an unparseable value falls back to the default"));
 });
 
 test("the pooled graph is byte-identical to the serial one, order included", async () => {
   const d = repo(MIN_FILES_FOR_POOL + 20);
 
-  await withWorkers("1", () => buildGraph(d, { contextDir: join(d, "serial"), graphOnly: true, reuse: false }));
-  await withWorkers("8", () => buildGraph(d, { contextDir: join(d, "pooled"), graphOnly: true, reuse: false }));
+  // The serial path reports each file, the pool one tick per worker: the count proves
+  // which of the two really parsed.
+  const ticks = { serial: 0, pooled: 0 };
+  const build = (name: "serial" | "pooled") =>
+    buildGraph(d, { contextDir: join(d, name), graphOnly: true, reuse: false, onProgress: (p) => { if (p.phase === "parse") ticks[name]++; } });
+  await withWorkers("1", () => build("serial"));
+  await withWorkers("8", () => build("pooled"));
+  assert.equal(ticks.serial, MIN_FILES_FOR_POOL + 20, "one worker parses on this thread");
+  assert.equal(ticks.pooled, 8, "eight workers parsed");
 
   const serial = readGraph(wiringPath(join(d, "serial")));
   const pooled = readGraph(wiringPath(join(d, "pooled")));
