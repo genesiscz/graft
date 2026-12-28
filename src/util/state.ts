@@ -9,9 +9,11 @@
  * on top of each other. `claude/state.ts` re-exports all of this, so nothing
  * outside had to change when it moved.
  */
-import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, statSync, openSync, writeSync, closeSync, fchmodSync, constants } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join, dirname, isAbsolute } from 'node:path';
 import { ensureIgnored } from './ignore.js';
+import { mapDirFor } from '../context/map-dir.js';
 
 export interface Stats {
   nodeCount: number; edgeCount: number; languages: string[];
@@ -21,6 +23,11 @@ export interface Stats {
 }
 
 export const LOCK_STALE_MS = 300000;
+/** Past this, a lock is taken over even when its pid is alive: that pid may be a new
+ * process that got a dead one's number. Longer than any build's own time limit (a
+ * first build gets 10 minutes, `graph/refresh.ts`), so a build that is still running
+ * keeps its lock. */
+export const LOCK_MAX_MS = 15 * 60_000;
 
 export function emptyStats(): Stats {
   return { nodeCount: 0, edgeCount: 0, languages: [], totalCount: 0, readyCount: 0,
@@ -43,7 +50,7 @@ const LOCK_FILE = '.sync.lock';
  */
 export function resolveContextDir(projectDir: string): string {
   const override = process.env.GRAFT_DIR;
-  if (!override) return join(projectDir, 'graft');
+  if (!override) return mapDirFor(projectDir);
   return isAbsolute(override) ? override : join(projectDir, override);
 }
 
@@ -67,11 +74,23 @@ export function readJson<T>(p: string): T | null {
  * open) accumulates one full-size file per attempt, and nothing in graft ever lists
  * `.cache/` to clean them up.
  */
-export function writeJsonAtomic(p: string, value: unknown, compact = false): void {
+export function writeJsonAtomic(p: string, value: unknown, compact = false, mode?: number): void {
   mkdirSync(dirname(p), { recursive: true });
-  const tmp = `${p}.${process.pid}.tmp`;
+  // A name no one can guess, opened new-only and never through a link: a link
+  // planted where the temp file goes is neither written through nor renamed
+  // into place (D85).
+  const tmp = `${p}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
   try {
-    writeFileSync(tmp, compact ? JSON.stringify(value) : JSON.stringify(value, null, 2));
+    // `mode` applies to the new file before it's renamed into place, so a
+    // secret is never readable by others even for a moment.
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), mode ?? 0o666);
+    try {
+      if (mode !== undefined && process.platform !== 'win32') fchmodSync(fd, mode);
+      const buf = Buffer.from(compact ? JSON.stringify(value) : JSON.stringify(value, null, 2), 'utf8');
+      for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, p);
   } catch (e) {
     try { rmSync(tmp, { force: true }); } catch { /* nothing more we can do */ }
@@ -88,9 +107,10 @@ export function writeStats(d: string, s: Stats): void { writeJsonAtomic(statsPat
  * Missing fields always retain backwards-compatible defaults.
  */
 export interface BuildConfig {
-  /** SKIP_DIRS names to include in this repo's walks, persisted so a LATER
-   * no-flag build — and the fingerprint/refresh path, which never sees CLI
-   * flags at all — behave identically to the invocation that set it. */
+  /** SKIP_DIRS names and named hidden directories (except `.git`, `.trail`, `.graft`) to include
+   * in this repo's walks, persisted so a LATER no-flag build — and the
+   * fingerprint/refresh path, which never sees CLI flags at all — behave
+   * identically to the invocation that set it. */
   includeDirs?: string[];
   /** Whether initialized Git submodules (gitlinks) are folded into this repo's
    * graph. Absent/false keeps the historical boundary at the superproject. */
@@ -103,11 +123,6 @@ export interface BuildConfig {
    * checkout someone parked in the tree. Absent/false keeps the historical
    * boundary. */
   followNestedRepos?: boolean;
-  /** The Trail brain this repo's rules come from: the brain id and the token to
-   * read it with. Persisted here — in the git-ignored `.graft/` — rather than in
-   * `~/.graft/`, because a brain belongs to one repository and two checkouts on
-   * one machine must not share one. `undefined` clears it. */
-  brain?: { brainId: string; token: string; baseUrl?: string };
   /** Where graft records "do not commit" for what it writes here: `.gitignore`,
    * `.git/info/exclude`, or nowhere (util/ignore.ts). Set by `graft init --ignore`. */
   ignore?: 'gitignore' | 'exclude' | 'none';
@@ -123,6 +138,8 @@ export function buildConfigPath(d: string): string { return join(d, BUILD_CONFIG
 /** Keep local build configuration out of Git without coupling it to the
  * generated graph directory. Best-effort, matching graph-cache ignore setup. */
 function ensureBuildConfigIgnored(d: string): void {
+  const noGitignore = process.env.GRAFT_NO_GITIGNORE;
+  if (noGitignore && noGitignore !== '0' && noGitignore !== 'false') return;
   ensureIgnored(d, BUILD_CONFIG_DIR, { note: "graft's local repository settings — not committed.", dir: true, secret: true });
 }
 
@@ -198,42 +215,78 @@ export function acquireLockIn(cache: string): boolean {
     return true;
   } catch (e: any) {
     if (e?.code !== 'EEXIST') throw e;
-    if (!lockIsStale(p)) return false;
+    if (!lockStale(p)) return false;
     try { rmSync(p); } catch { /* another process reclaimed it */ }
     try { writeFileSync(p, payload, { flag: 'wx' }); return true; }
     catch (e2: any) { if (e2?.code === 'EEXIST') return false; throw e2; }
   }
 }
 
-/** Dead owner, or older than `LOCK_STALE_MS`, or gone from under us. */
-function lockIsStale(p: string): boolean {
-  const owner = lockOwner(p);
-  if (owner !== null && !processAlive(owner)) return true;
-  try { return Date.now() - statSync(p).mtimeMs >= LOCK_STALE_MS; } catch { return true; }
+export function releaseLockIn(cache: string): void {
+  try { rmSync(join(cache, LOCK_FILE)); } catch { /* already gone */ }
 }
-
-function lockOwner(p: string): number | null {
-  try {
-    const pid = JSON.parse(readFileSync(p, 'utf8'))?.pid;
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
+/** Whether someone holds the lock in `cache`: the file is there and not yet reclaimable. */
+export function lockHeldIn(cache: string): boolean {
+  const p = join(cache, LOCK_FILE);
+  try { statSync(p); } catch { return false; }
+  return !lockStale(p);
 }
 
 /**
- * `kill(pid, 0)` delivers nothing; it only asks whether the pid exists. EPERM means
- * it does, under another user, which counts as alive here. ESRCH is the one answer
- * that says it is gone; anything else is not evidence and reads as alive.
+ * Put this process's pid in a lock it was handed. `claude/sync-run.ts` runs the build
+ * for whoever took the lock and then exited, so the lock must name the process that
+ * is actually building, or it reads as abandoned once LOCK_STALE_MS passes.
  */
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e: any) {
-    return e?.code !== 'ESRCH';
-  }
+export function claimLock(d: string): void {
+  try { writeFileSync(join(cacheDir(d), LOCK_FILE), JSON.stringify({ pid: process.pid, at: new Date().toISOString() })); } catch { /* the age rule still covers it */ }
 }
-export function releaseLockIn(cache: string): void {
-  try { rmSync(join(cache, LOCK_FILE)); } catch { /* already gone */ }
+
+/**
+ * Whether another live process holds the lock in `cache`: a build or sync of this map
+ * is already running. Our own pid and our parent's don't count: `sync-run` holds the
+ * lock for the `build` it starts.
+ */
+export function lockHeldByOther(cache: string): boolean {
+  if (!lockHeldIn(cache)) return false;
+  const pid = lockPid(join(cache, LOCK_FILE));
+  return pid !== null && pid !== process.pid && pid !== process.ppid;
+}
+
+/**
+ * A lock names the pid that took it, and a lock whose owner is gone is free at once:
+ * every holder can die without unwinding (SIGKILL on a hook budget, a session closing
+ * over a detached sync, a build OOM), and waiting LOCK_STALE_MS meant minutes of
+ * stale answers for a file nobody held. A lock with no readable pid waits out
+ * LOCK_STALE_MS. A live owner keeps it until LOCK_MAX_MS, so a long first build is
+ * not doubled, while a reused pid cannot hold it forever.
+ */
+function lockStale(p: string): boolean {
+  let age: number;
+  try { age = Date.now() - statSync(p).mtimeMs; } catch { return true; }
+  if (age >= LOCK_MAX_MS) return true;
+  const pid = lockPid(p);
+  return pid === null ? age >= LOCK_STALE_MS : !pidAlive(pid);
+}
+
+/** The pid a project's lock names, or null. */
+export function lockPidOf(d: string): number | null {
+  return lockPid(join(cacheDir(d), LOCK_FILE));
+}
+
+/** Name `pid` as the owner of a lock this process took and still finds there. */
+export function handLockTo(cache: string, pid: number): void {
+  const p = join(cache, LOCK_FILE);
+  try {
+    statSync(p);
+    writeFileSync(p, JSON.stringify({ pid, at: new Date().toISOString() }));
+  } catch { /* already released by the new owner */ }
+}
+
+function lockPid(p: string): number | null {
+  const pid = readJson<{ pid?: unknown }>(p)?.pid;
+  return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === 'EPERM'; }
 }

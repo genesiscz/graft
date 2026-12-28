@@ -16,6 +16,7 @@ import { assertPrefixIndexed, pathUnderPrefix } from "../graph/scopes.js";
 import { normalizePathPrefix } from "../util/paths.js";
 import { savingsFor, type Savings } from "../context/savings.js";
 import { readSourceFile } from "../util/source.js";
+import { userRegExp } from "./user-regexp.js";
 
 export interface GrepHit {
   line: number;
@@ -73,11 +74,34 @@ export interface GrepOptions {
   /** Stop collecting hits after this many; the rest are tallied into
    * `truncated.hits`. Default 300. */
   maxHits?: number;
+  /** Leave test files out entirely (#425) — paths matching isTestPath.
+   * Default true: tests are included, labelled by the formatters. Excluded
+   * files are not counted into `filesSearched` (they were not searched). */
+  includeTests?: boolean;
 }
 
 const DEFAULT_MAX_HITS = 300;
 const MAX_HIT_TEXT = 160;
 const SPAN_RE = /^L(\d+)-L(\d+)$/;
+
+/** Matches a test file's repo-relative path: a test directory (`tests/`,
+ * `test/`, `__tests__/`, `spec/`), a test-suffixed file (`.test.ts`, `.spec.js`,
+ * `_test.go`), or a Python test module (`test_*.py`, `conftest.py`). The
+ * `.test.` / `.spec.` forms need the surrounding dots so `testing.ts` and
+ * `latest.ts` stay production. Case-insensitive: Windows-checked trees use
+ * `Service.Test.ts` in the wild. */
+const TEST_PATH_RE = /(^|\/)(tests?|__tests__|spec)\/|(_test|\.test|\.spec)\.[a-z]+$|(^|\/)(test_[^/]+|conftest)\.py$/i;
+
+/**
+ * Whether `path` looks like a test file. Shared by every find surface that
+ * needs test awareness (#425): `ask` de-ranks them (TEST_RANK_PENALTY),
+ * `grep`/`callers` label and can exclude them (`--no-tests`), `blast` already
+ * separated `testModules`. Lives in the search layer so the graph layer and
+ * the CLI formatters can use it without importing the ask layer.
+ */
+export function isTestPath(path: string): boolean {
+  return TEST_PATH_RE.test(path || "");
+}
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -95,17 +119,20 @@ interface SymbolSpan {
   end: number;
 }
 
-/** The file's symbol nodes, sorted ascending by span start — the order
- * `enclosingSymbol` scans in to find the innermost containing span. */
-function symbolsOf(graph: GraphV1, path: string): SymbolSpan[] {
-  const out: SymbolSpan[] = [];
+/** Index symbols once by file path. Sorting each bucket preserves the order
+ * `enclosingSymbol` scans to find the innermost containing span. */
+function symbolsByPath(graph: GraphV1): Map<string, SymbolSpan[]> {
+  const byPath = new Map<string, SymbolSpan[]>();
   for (const n of graph.nodes) {
-    if (n.kind === "file" || n.path !== path) continue;
+    if (n.kind === "file") continue;
     const b = spanBounds(n.span);
-    if (b) out.push({ node: n, start: b.start, end: b.end });
+    if (!b) continue;
+    let symbols = byPath.get(n.path);
+    if (!symbols) byPath.set(n.path, (symbols = []));
+    symbols.push({ node: n, start: b.start, end: b.end });
   }
-  out.sort((a, b) => a.start - b.start);
-  return out;
+  for (const symbols of byPath.values()) symbols.sort((a, b) => a.start - b.start);
+  return byPath;
 }
 
 /** Innermost symbol containing `line`: among spans that contain it, the one
@@ -139,8 +166,9 @@ function toSymbolRef(n: NodeV1): GrepSymbolRef {
 
 export function grepGraph(graph: GraphV1, repoRoot: string, pattern: string, opts: GrepOptions = {}): GrepResult {
   const maxHits = opts.maxHits ?? DEFAULT_MAX_HITS;
-  const source = opts.fixed ? escapeRegExp(pattern) : pattern;
-  const regex = new RegExp(source, opts.ignoreCase ? "i" : "");
+  const flags = opts.ignoreCase ? "i" : "";
+  // A pattern is a regex by design; userRegExp rebuilds it from escaped literals and refuses a nested repeat.
+  const regex = opts.fixed ? new RegExp(escapeRegExp(pattern), flags) : userRegExp(pattern, flags);
 
   const inDegree = computeInDegree(graph);
   // Same segment-aware prefix rule as `ask --in` / `callers --in`, and the same
@@ -149,8 +177,11 @@ export function grepGraph(graph: GraphV1, repoRoot: string, pattern: string, opt
   const inPrefix = opts.in ? normalizePathPrefix(opts.in) : undefined;
   if (inPrefix) assertPrefixIndexed(graph, inPrefix);
   const fileNodes = graph.nodes.filter(
-    (n) => n.kind === "file" && (inPrefix === undefined || pathUnderPrefix(n.path, inPrefix)),
+    (n) => n.kind === "file"
+      && (inPrefix === undefined || pathUnderPrefix(n.path, inPrefix))
+      && (opts.includeTests !== false || !isTestPath(n.path)), // #425: --no-tests
   );
+  const symbolsByFile = symbolsByPath(graph);
 
   const groups = new Map<string, GrepGroup>();
   let collected = 0;
@@ -171,7 +202,7 @@ export function grepGraph(graph: GraphV1, repoRoot: string, pattern: string, opt
       continue;
     }
 
-    const symbols = symbolsOf(graph, file.path);
+    const symbols = symbolsByFile.get(file.path) ?? [];
     const lines = text.split("\n");
 
     for (let i = 0; i < lines.length; i++) {

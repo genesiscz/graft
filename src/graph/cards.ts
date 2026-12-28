@@ -15,17 +15,24 @@
  * `signature`, so cards are useful even in a $0 structure-only build.
  */
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { relPosix } from "../util/paths.js";
-import matter from "gray-matter";
+import { matter } from "../util/front-matter.js";
 import type { GraphV1, NodeV1 } from "./types.js";
 import { CACHE_DIR, readNodes } from "../context/node-file.js";
 import { GRAPH_DIR } from "./write.js";
+import { inBrand } from "../brand.js";
 
 const INDEX_FILE = "INDEX.md";
 /** Where a root-level file card goes when `graft/<stem>.md` is already a concept
  * node (same stem as a slug — Laravel `server.php` vs a "Server" concept). */
 const ROOT_CARD_DIR = "_root";
+
+function writeIfChanged(path: string, content: string): void {
+  if (existsSync(path) && readFileSync(path, "utf8") === content) return;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
 
 export interface CardFileInfo {
   /** Card path relative to the context dir, e.g. "src/ai/providers.md". */
@@ -61,6 +68,11 @@ function cardPathFor(outDir: string, sourcePath: string): string {
   if (sourcePath.includes("/")) return primary;
   if (isConceptNodeFile(primary)) return join(outDir, ROOT_CARD_DIR, md);
   return primary;
+}
+
+/** Reserve the same paths on case-sensitive and case-insensitive volumes. */
+function cardKey(path: string): string {
+  return path.normalize("NFC").toLowerCase();
 }
 
 /** Starting line of an "L43-L55" span, for stable ordering (0 if unparseable). */
@@ -179,13 +191,31 @@ export function writeCards(graph: GraphV1, outDir: string): CardStats {
   const concepts = conceptsByPath(outDir);
   const written = new Set<string>();
   const files: CardFileInfo[] = [];
+  // Keep legacy card names where possible. Reserve them before assigning any
+  // fallback so a.ts.md cannot take the ordinary card for a.ts.go.
+  const planned = [...byPath.keys()].sort().map((sourcePath) => ({
+    sourcePath,
+    cardPath: cardPathFor(outDir, sourcePath),
+  }));
+  const reserved = new Set(planned.map(({ cardPath }) => cardKey(cardPath)));
+  const used = new Set([cardKey(join(outDir, INDEX_FILE))]);
 
-  for (const [sourcePath, group] of byPath) {
+  for (let { sourcePath, cardPath } of planned) {
+    const group = byPath.get(sourcePath)!;
     const fileNode = group.find((n) => n.kind === "file");
     const symbols = group.filter((n) => n.kind !== "file");
-    const cardPath = cardPathFor(outDir, sourcePath);
-    mkdirSync(dirname(cardPath), { recursive: true });
-    writeFileSync(cardPath, renderCard(sourcePath, fileNode, symbols, concepts.get(sourcePath) ?? []));
+    if (used.has(cardKey(cardPath))) {
+      // Root fallbacks live with the concept-collision fallbacks so obsolete
+      // alternatives can be pruned without touching root concept files.
+      const dir = sourcePath.includes("/") ? dirname(cardPath) : join(outDir, ROOT_CARD_DIR);
+      const name = basename(sourcePath);
+      cardPath = join(dir, `${name}.md`);
+      for (let suffix = 2; reserved.has(cardKey(cardPath)) || used.has(cardKey(cardPath)); suffix++) {
+        cardPath = join(dir, `${name}.${suffix}.md`);
+      }
+    }
+    used.add(cardKey(cardPath));
+    writeIfChanged(cardPath, renderCard(sourcePath, fileNode, symbols, concepts.get(sourcePath) ?? []));
     written.add(cardPath);
     files.push({ card: relPosix(outDir, cardPath), path: sourcePath, symbols: symbols.length });
   }
@@ -208,6 +238,7 @@ export function writeCards(graph: GraphV1, outDir: string): CardStats {
  * nodes on disk and the per-file cards. Deterministic order; no timestamps.
  */
 export function writeIndex(outDir: string, files: CardFileInfo[]): void {
+  // Spelled by the name that built it: a trail-only machine has no `graft` to run.
   const lines: string[] = [
     "# graft — repo map",
     "",
@@ -223,7 +254,7 @@ export function writeIndex(outDir: string, files: CardFileInfo[]): void {
     "as the `graft` CLI everywhere else. Edges — who calls what — live only in the",
     "graph, not in these files: `graft callers <symbol>` is the only way to read them.",
     "",
-  ];
+  ].map((l) => inBrand(l));
 
   const concepts = readNodes(outDir).sort((a, b) => a.slug.localeCompare(b.slug));
   if (concepts.length) {
@@ -247,7 +278,7 @@ export function writeIndex(outDir: string, files: CardFileInfo[]): void {
     );
   }
 
-  writeFileSync(join(outDir, INDEX_FILE), lines.join("\n"));
+  writeIfChanged(join(outDir, INDEX_FILE), lines.join("\n"));
 }
 
 /** One symbol a concept node covers: its name, kind, and `path:span` pointer. */
@@ -307,7 +338,7 @@ export function writeCovers(graph: GraphV1, outDir: string): number {
 
     // Re-stringify with covers appended last, so re-runs produce a stable diff.
     const { covers: _prev, ...rest } = parsed.data as Record<string, unknown>;
-    writeFileSync(full, matter.stringify(parsed.content, { ...rest, covers }));
+    writeIfChanged(full, matter.stringify(parsed.content, { ...rest, covers }));
     enriched++;
   }
   return enriched;

@@ -1,26 +1,17 @@
 /**
- * Parallel Tier-1 extraction for depth-tier (native-grammar) files, across worker
- * threads.
+ * Parallel Tier-1 extraction for depth-tier files, across worker threads.
  *
- * tree-sitter's native bindings load and parse correctly inside a `worker_thread`:
- * verified, a fresh `Parser` + `setLanguage` in a worker returns a correct tree in
- * ~19ms cold. `extractFile` itself needs no change to run there — its `Parser` is a
- * module-level singleton (`extract.ts`), which is exactly the pattern that already
- * works in the caller's thread; a worker gets its OWN module instance (workers never
- * share module state), so nothing here is shared or synchronized across workers,
- * only reused within one, the same way the serial loop reuses it across files.
+ * A worker gets its own module instances, so it loads the WASM grammars it needs
+ * and its own parser (depth-parser.ts), which frees each tree after use. Nothing
+ * is shared between workers, and terminating one frees its whole WASM heap.
  *
- * Only the depth tier goes through the pool. The breadth tier's WASM grammars need
- * an async warmup this module does not replicate, and containers (`.vue` and
- * friends) are a small minority — both stay on the caller's thread, unchanged, in
- * `build.ts`.
+ * Only the depth tier goes through the pool. The breadth tier and containers
+ * (`.vue` and friends) are a small minority and stay on the caller's thread.
  *
- * Gated by `GRAFT_PARSE_WORKERS` (default 8; `0` or `1` = serial, the exact code path
- * `buildGraph` used before this existed). Below `MIN_FILES_FOR_POOL` the pool never
- * spawns regardless of the env var: loading 9 native grammars per worker thread costs
- * real time, and a job too small to amortize that would only get slower. That
- * threshold is also what keeps this invisible to the test suite's many small
- * fixture repos — nobody has to opt out per-test.
+ * Gated by `GRAFT_PARSE_WORKERS` (default 8; `0` or `1` = serial). Below
+ * `MIN_FILES_FOR_POOL` the pool never spawns: loading grammars in each worker costs
+ * real time, and a small job would only get slower. That threshold also keeps the
+ * pool out of the test suite's small fixture repos.
  */
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
@@ -49,7 +40,7 @@ export interface ParseOutcome {
 }
 
 /** Below this many depth-tier files needing a parse, run serially instead: measured
- * on this repo, one worker's native-grammar warmup is single-digit milliseconds per
+ * on this repo, one worker's grammar warmup is single-digit milliseconds per
  * language actually used, but paying it across 8 threads for a handful of files
  * costs more than the parse itself would. */
 export const MIN_FILES_FOR_POOL = 64;

@@ -11,20 +11,25 @@ import { resolve } from "node:path";
 import { contextDirFor } from "../context/node-file.js";
 import { withSavings } from "../context/savings.js";
 import { loadGraphCached } from "../graph/load.js";
-import { grepGraph, type GrepGroup, type GrepResult } from "./grep.js";
+import { grepGraph, isTestPath, type GrepGroup, type GrepResult } from "./grep.js";
+import { cmd } from "../brand.js";
+import { ignoredCode, ignoredLabel } from "./ignored-code.js";
 
 export interface GrepCliOptions {
   ignoreCase?: boolean;
   fixed?: boolean;
   in?: string;
   json?: boolean;
+  /** #425: false = leave test files out entirely (--no-tests). Default true. */
+  includeTests?: boolean;
   /** the top-level `--dir` override, so this command respects it like every other. */
   globalDir?: string;
 }
 
 function groupHeader(g: GrepGroup): string {
-  if (g.symbol) return `${g.symbol.name} · ${g.symbol.kind} · ${g.symbol.path}:${g.symbol.span} · ${g.inDegree} in-edges`;
-  return `${g.path} (module level) · ${g.inDegree} in-edges`;
+  const testTag = isTestPath(g.path) ? " [test]" : ""; // #425: name the test file, don't let it read as production
+  if (g.symbol) return `${g.symbol.name} · ${g.symbol.kind} · ${g.symbol.path}:${g.symbol.span}${testTag} · ${g.inDegree} in-edges`;
+  return `${g.path}${testTag} (module level) · ${g.inDegree} in-edges`;
 }
 
 function formatGroup(g: GrepGroup): string {
@@ -57,7 +62,10 @@ export function formatGrepResult(result: GrepResult): string {
   // line is a header — see withSavings).
   const note = truncationNote(result);
   const head = note ? `${formatGrepHeader(result)}\n${note}` : formatGrepHeader(result);
-  const blocks = [head, "", ...result.groups.map((g) => formatGroup(g) + "\n")];
+  // #425: production groups first, test groups after — a stable partition, so
+  // the in-degree ordering inside each half is untouched.
+  const ordered = [...result.groups.filter((g) => !isTestPath(g.path)), ...result.groups.filter((g) => isTestPath(g.path))];
+  const blocks = [head, "", ...ordered.map((g) => formatGroup(g) + "\n")];
   const out = blocks.join("\n").replace(/\n+$/, "\n");
   return withSavings(out, result.saved);
 }
@@ -69,12 +77,18 @@ export function formatGrepResult(result: GrepResult): string {
  * Truncation is never silent, even on the zero-hit path: if some indexed
  * files couldn't be read (`truncated.files > 0`), that's called out too —
  * otherwise a zero-hit result on a stale graph or wrong root reads as "no
- * matches" when really some files were never searched at all. */
-export function zeroHitNote(result: GrepResult): string {
-  const base = `no hits for "${result.pattern}" in ${result.filesSearched} indexed files. The pattern may be too specific — retry graft grep with a bare symbol name or short substring (drop the receiver, full signature, and regex anchors). All indexed code was searched; use raw grep -rn only for genuinely unindexed files (docs, configs, brand-new files)`;
+ * matches" when really some files were never searched at all.
+ *
+ * `ignored`: git-ignored code under the root (see `ignoredCode`). When there
+ * is some, the note names it instead of saying all the code was searched. */
+export function zeroHitNote(result: GrepResult, ignored: string[] = []): string {
+  const retry = `no hits for "${result.pattern}" in ${result.filesSearched} indexed files. The pattern may be too specific — retry ${cmd("graft grep")} with a bare symbol name or short substring (drop the receiver, full signature, and regex anchors).`;
+  const base = ignored.length
+    ? `${retry} Git-ignored code isn't indexed and wasn't searched: ${ignoredLabel(ignored)}. Run grep -rn there, and on docs and configs`
+    : `${retry} All indexed code was searched; use raw grep -rn only for genuinely unindexed files (docs, configs, brand-new files)`;
   const { files } = result.truncated;
   if (files === 0) return base;
-  return `${base} — note: ${files} indexed file${files === 1 ? "" : "s"} could not be read (stale graph? run graft build)`;
+  return `${base} — note: ${files} indexed file${files === 1 ? "" : "s"} could not be read (stale graph? run ${cmd("graft build")})`;
 }
 
 /**
@@ -89,13 +103,13 @@ export function runGrepCommand(pattern: string, dir: string, opts: GrepCliOption
   const contextDir = contextDirFor(root, opts.globalDir);
   const graph = loadGraphCached(contextDir);
   if (!graph) {
-    console.error("✗ no graph — run graft build first");
+    console.error(`✗ no graph — run ${cmd("graft build")} first`);
     process.exit(1);
   }
 
   let result: GrepResult;
   try {
-    result = grepGraph(graph, root, pattern, { ignoreCase: opts.ignoreCase, fixed: opts.fixed, in: opts.in });
+    result = grepGraph(graph, root, pattern, { ignoreCase: opts.ignoreCase, fixed: opts.fixed, in: opts.in, includeTests: opts.includeTests });
   } catch (err) {
     // `new RegExp` throws SyntaxError; anything else (an unindexed `--in` prefix)
     // is a different mistake and must not be reported as a bad pattern.
@@ -111,7 +125,7 @@ export function runGrepCommand(pattern: string, dir: string, opts: GrepCliOption
   }
 
   if (result.totalHits === 0) {
-    console.error(zeroHitNote(result));
+    console.error(zeroHitNote(result, ignoredCode(root)));
     return;
   }
 

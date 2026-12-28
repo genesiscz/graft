@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR:-.}/.trail/hook.cjs\" session-start || exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "extraKnownMarketplaces": {
+    "coffeehouse": {
+      "source": {
+        "source": "github",
+        "repo": "trailhq/coffeehouse"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "coffeehouse@coffeehouse": true
+  }
+}

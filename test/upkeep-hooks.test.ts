@@ -6,10 +6,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { main } from '../src/claude/hooks.js';
 import { readStamp, runningVersion, updateCachePath } from '../src/upkeep.js';
 import { tmpRepo } from './helpers.js';
+import { timeBar } from './machine-speed.js';
+
+// Each test makes a home of its own: one set for the whole run would win over it.
+delete process.env.TRAIL_HOME;
+delete process.env.CLAUDE_CONFIG_DIR;
 
 /** A repo that looks like a previous `graft init` ran here, with no stamp — i.e.
  * wired by a graft old enough not to have written one. */
@@ -40,7 +45,9 @@ async function runHook(event: string, repo: string, home: string): Promise<strin
     dir: process.env.CLAUDE_PROJECT_DIR,
   };
   let out = '';
-  process.stdout.write = ((chunk: string) => { out += chunk; return true; }) as typeof process.stdout.write;
+  // The hook writes strings; the test runner's own reports (bytes, on Node 20) pass through.
+  const write = saved.write.bind(process.stdout);
+  process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => (typeof chunk === 'string' ? ((out += chunk), true) : (write as (...a: unknown[]) => boolean)(chunk, ...rest))) as typeof process.stdout.write;
   process.env.GRAFT_TEST_STDIN = JSON.stringify({ cwd: repo, session_id: 'test' });
   process.env.HOME = home;
   process.env.USERPROFILE = home;
@@ -106,13 +113,25 @@ test('a stale cache is used as-is: the hook never fetches', async () => {
   const before = Date.now();
   const ctx = contextOf(await runHook('session-start', repo, home));
   assert.doesNotMatch(ctx, /available/);
-  assert.ok(Date.now() - before < 2000, 'no network round trip');
+  assert.ok(Date.now() - before < timeBar(2000, 6000), 'no network round trip');
 });
 
 test('an unwired repo is left completely alone', async () => {
   const repo = tmpRepo('hook-unwired');
-  const out = await runHook('session-start', repo, homeWithCache('hook-unwired-home', null));
-  assert.equal(out, '', 'no INDEX.md, no wiring, nothing to say');
+  const home = homeWithCache('hook-unwired-home', null);
+  // Skills are on by default and are the person's, in every repo: with them off, there is nothing to say here.
+  mkdirSync(join(home, '.trail'), { recursive: true });
+  writeFileSync(join(home, '.trail', 'settings.json'), JSON.stringify({ v: 1, skills: 'off' }));
+  const out = await runHook('session-start', repo, home);
+  assert.equal(out, '', 'no INDEX.md, no wiring, skills off: nothing to say');
+  assert.equal(existsSync(join(repo, '.claude')), false, 'never wires a repo that was not wired');
+});
+
+test('with skills on by default, an unwired repo hears only about skills, and is still never wired', async () => {
+  const repo = tmpRepo('hook-unwired-on');
+  const ctx = contextOf(await runHook('session-start', repo, homeWithCache('hook-unwired-on-home', null)));
+  assert.match(ctx, /keeps commands that worked here as skills, and keeps one only after the person says yes/);
+  assert.doesNotMatch(ctx, /available|INDEX\.md|graft is now Trail-code/, 'no upkeep words in a repo nobody wired');
   assert.equal(existsSync(join(repo, '.claude')), false, 'never wires a repo that was not wired');
 });
 
@@ -120,4 +139,23 @@ test('a wired repo with no graph built yet gets no upgrade line either', async (
   const repo = wiredRepo('hook-nograph');
   const ctx = contextOf(await runHook('session-start', repo, homeWithCache('hook-nograph-home', '99.0.0')));
   assert.doesNotMatch(ctx, /available/);
+});
+
+test('a repo graft set up, on a machine without trail, hands the agent the trail line once a week', async () => {
+  const path = process.env.PATH;
+  const ci = process.env.CI;
+  // node and git, and no trail command; and not CI, where the line stays quiet
+  process.env.PATH = [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter);
+  delete process.env.CI;
+  try {
+    const home = homeWithCache('hook-handover-home', null);
+    const first = contextOf(await runHook('session-start', wiredRepo('hook-handover'), home));
+    assert.match(first, /graft is now Trail-code/);
+    assert.match(first, /`graft upgrade` adds it/);
+    const again = contextOf(await runHook('session-start', wiredRepo('hook-handover-2'), home));
+    assert.doesNotMatch(again, /graft is now Trail-code/, 'once a week, not every session');
+  } finally {
+    process.env.PATH = path;
+    if (ci !== undefined) process.env.CI = ci;
+  }
 });

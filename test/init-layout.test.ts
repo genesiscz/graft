@@ -49,7 +49,7 @@ test('--layout global writes only under the home, and records the layout for rep
   assert.equal(existsSync(join(repo, '.gitignore')), false, 'no .gitignore');
   assert.equal(existsSync(join(repo, '.mcp.json')), false, 'no repo .mcp.json');
   const settings = JSON.parse(readFileSync(join(home, '.claude', 'settings.json'), 'utf8'));
-  assert.match(settings.hooks.UserPromptSubmit[0].hooks[0].command, /graft-hooks\.cjs" prompt$/);
+  assert.match(settings.hooks.UserPromptSubmit[0].hooks[0].command, /graft-hooks\.cjs" prompt \|\| exit 0$/);
   assert.equal(settings.statusLine, undefined, 'no global statusline');
   assert.ok(JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8')).mcpServers.graft);
   const skill = readFileSync(skillOf(home), 'utf8');

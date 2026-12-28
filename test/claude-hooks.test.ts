@@ -1,11 +1,16 @@
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { underGraft, main, lastFileScopeHint, promptAskTimeout } from '../src/claude/hooks.js';
 import { readStats, readSession } from '../src/claude/state.js';
 import { runSync } from '../src/claude/sync-run.js';
+import { buildGraph } from '../src/graph/build.js';
+import { fingerprintPath } from '../src/graph/fingerprint.js';
+import { writeWorkspace } from '../src/graph/workspace.js';
 import { savingsLine } from '../src/context/savings.js';
 import { CI_ENV_VARS } from '../src/telemetry/gate.js';
 import { writeStats, emptyStats, acquireLock, releaseLock, resolveContextDir } from '../src/claude/state.js';
@@ -30,7 +35,7 @@ test('post-edit marks dirty and records lastFile', async () => {
   mkdirSync(join(d, 'graft', '.graph'), { recursive: true });
   writeFileSync(join(d, 'graft', '.graph', 'wiring.json'),
     JSON.stringify({ meta: { nodeCount: 0, edgeCount: 0, languages: [] }, nodes: [], edges: [] }));
-  // post-edit no longer runs `graft check` at all (removed: too slow on large repos) — just dirty + lastFile.
+  // post-edit runs no `graft check` in-process (#483) — just dirty + lastFile; the count is backgrounded.
   process.env.CLAUDE_PROJECT_DIR = d;
   const stdin = JSON.stringify({ tool_input: { file_path: join(d, 'src', 'auth.ts') } });
   await runWithStdin(stdin, () => main('post-edit'));
@@ -118,9 +123,21 @@ test('post-edit leaves the graph clean when nothing it indexes moved, or the fil
 });
 
 // helper: hooks.ts reads process.env.GRAFT_TEST_STDIN first (test seam), else fd 0.
+
+// helper: hooks.ts reads process.env.GRAFT_TEST_STDIN first (test seam), else fd 0. A Trail home of the test's own
+// when none is set (b7 review): session start reads every-repo learnings and names, once, what trail init kept,
+// which must never reach the real ~/.trail.
 async function runWithStdin(text: string, fn: () => Promise<void>): Promise<void> {
   process.env.GRAFT_TEST_STDIN = text;
-  try { await fn(); } finally { delete process.env.GRAFT_TEST_STDIN; }
+  const ownHome = process.env.TRAIL_HOME === undefined;
+  if (ownHome) process.env.TRAIL_HOME = mkdtempSync(join(tmpdir(), 'graft-hooks-trail-'));
+  try { await fn(); } finally {
+    delete process.env.GRAFT_TEST_STDIN;
+    if (ownHome) {
+      rmSync(process.env.TRAIL_HOME!, { recursive: true, force: true });
+      delete process.env.TRAIL_HOME;
+    }
+  }
 }
 
 /** Poll for a detached child's side effect; false if it never shows within `ms`. */
@@ -183,7 +200,9 @@ test('runSync takes the lock itself, clears dirty/syncing, recomputes stats, rel
     JSON.stringify({ meta: { nodeCount: 2, edgeCount: 1, languages: ['typescript'] },
       nodes: [{ id: 'a', summary_state: 'ready' }, { id: 'b', summary_state: 'pending' }],
       edges: [{ from: 'a', to: 'b' }] }));
-  runSync(d, fakeBuild);
+  let owner: unknown;
+  runSync(d, (dir) => { owner = JSON.parse(readFileSync(join(dir, 'graft', '.cache', '.sync.lock'), 'utf8')).pid; fakeBuild(dir); });
+  assert.equal(owner, process.pid, 'the lock names the process running the build, not the one that took it');
   const s = readStats(d)!;
   assert.equal(s.dirty, false);
   assert.equal(s.syncing, false);
@@ -199,7 +218,9 @@ test('runSync stands down while another live process holds the lock', () => {
   const d = mkdtempSync(join(tmpdir(), 'graft-sync-'));
   mkdirSync(join(d, 'graft', '.graph'), { recursive: true });
   writeStats(d, { ...emptyStats(), dirty: true });
-  assert.equal(acquireLock(d), true, 'this process is the live holder');
+  // Another live process: a lock that names sync-run's own pid is its own to use.
+  mkdirSync(join(d, 'graft', '.cache'), { recursive: true });
+  writeFileSync(join(d, 'graft', '.cache', '.sync.lock'), JSON.stringify({ pid: process.ppid, at: new Date().toISOString() }));
   let built = 0;
   runSync(d, () => { built++; });
   assert.equal(built, 0, 'no second rebuild on top of the first');
@@ -257,6 +278,29 @@ test("runSync's default build passes --dir <resolved> to graft build when GRAFT_
   }
 });
 
+test("runSync's default build retains extension selection after an extractor change", async () => {
+  const d = mkdtempSync(join(tmpdir(), 'graft-sync-extensions-'));
+  const argsFile = join(d, 'args-seen.json');
+  const stub = join(d, 'build-stub.cjs');
+  writeFileSync(stub, `require('fs').writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));`);
+  process.env.GRAFT_TEST_CLI = stub;
+  process.env.GRAFT_DIR = 'elsewhere';
+  try {
+    await buildGraph(d, { contextDir: resolveContextDir(d), extensions: ['.go', '.rs'] });
+    const fpPath = fingerprintPath(resolveContextDir(d));
+    const fp = JSON.parse(readFileSync(fpPath, 'utf8'));
+    fp.extractor = 'prior-extractor';
+    writeFileSync(fpPath, JSON.stringify(fp));
+    runSync(d);
+    assert.deepEqual(JSON.parse(readFileSync(argsFile, 'utf8')), [
+      'build', '.', '--dir', resolveContextDir(d), '--extensions', '.go', '.rs',
+    ]);
+  } finally {
+    delete process.env.GRAFT_TEST_CLI;
+    delete process.env.GRAFT_DIR;
+  }
+});
+
 test('runSync clears syncing even if build throws (money-safe failure)', () => {
   const d = mkdtempSync(join(tmpdir(), 'graft-sync-'));
   writeStats(d, { ...emptyStats(), dirty: true });
@@ -278,6 +322,27 @@ test('runSync stays dirty when build succeeds but wiring is unreadable', () => {
   assert.equal(s.syncedAt, null, 'not marked synced');
   assert.equal(acquireLock(d), true, 'lock released');
   releaseLock(d);
+});
+
+test('runSync clears dirty after a workspace sync writes workspace.json', () => {
+  const d = mkdtempSync(join(tmpdir(), 'graft-sync-workspace-'));
+  for (const child of ['api', 'web']) mkdirSync(join(d, child, '.git'), { recursive: true });
+  writeWorkspace(d, { version: 1, children: ['api', 'web'] }, resolveContextDir(d));
+  const stub = join(d, 'build-stub.cjs');
+  writeFileSync(stub, '');
+  writeStats(d, { ...emptyStats(), dirty: true, syncing: true, staleCount: 2 });
+  acquireLock(d);
+  process.env.GRAFT_TEST_CLI = stub;
+  try {
+    runSync(d);
+    const s = readStats(d)!;
+    assert.equal(s.dirty, false, 'a workspace parent has no wiring.json; workspace.json is its index');
+    assert.equal(s.syncing, false);
+    assert.ok(s.syncedAt);
+    assert.equal(acquireLock(d), true, 'lock released');
+  } finally {
+    delete process.env.GRAFT_TEST_CLI;
+  }
 });
 
 // ── lastFileScopeHint (the "you're working in backend/, weight it" hint) ──
@@ -465,6 +530,32 @@ test('prompt hook omits --in on a single-scope repo even with lastFile set', asy
   }
 });
 
+test("prompt hook's graft child never waits for a repo's first build", async () => {
+  const d = mkdtempSync(join(tmpdir(), 'graft-prompt-wait-'));
+  mkdirSync(join(d, 'graft', '.graph'), { recursive: true });
+  writeFileSync(join(d, 'graft', '.graph', 'wiring.json'),
+    JSON.stringify({ meta: { nodeCount: 0, edgeCount: 0, languages: [] }, nodes: [], edges: [] }));
+  const stub = join(d, 'env-stub.cjs');
+  const seen = join(d, 'wait-seen.txt');
+  writeFileSync(
+    stub,
+    `require('fs').writeFileSync(${JSON.stringify(seen)}, String(process.env.GRAFT_FIRST_BUILD_WAIT_MS));\n` +
+      `process.stdout.write(JSON.stringify({ query: '', mode: 'lexical', hits: [], coverage: 1 }));\n`,
+  );
+  process.env.CLAUDE_PROJECT_DIR = d;
+  process.env.GRAFT_TEST_CLI = stub;
+  try {
+    await runWithStdin(
+      JSON.stringify({ session_id: 'p-wait', prompt: 'how does auth work here' }),
+      () => main('prompt'),
+    );
+    assert.equal(readFileSync(seen, 'utf8'), '0', 'it starts the build and answers within the hook budget');
+  } finally {
+    delete process.env.GRAFT_TEST_CLI;
+    delete process.env.CLAUDE_PROJECT_DIR;
+  }
+});
+
 test('prompt hook omits --in and logs to stderr when lastFile is ambiguous across scopes', async () => {
   const d = mkdtempSync(join(tmpdir(), 'graft-prompt-scope-'));
   mkdirSync(join(d, 'graft', '.graph'), { recursive: true });
@@ -512,7 +603,7 @@ test('prompt branch stays silent and writes no session when graft is not built',
   process.env.CLAUDE_PROJECT_DIR = d;
   const chunks: string[] = [];
   const orig = process.stdout.write.bind(process.stdout);
-  (process.stdout as any).write = (s: any) => { chunks.push(String(s)); return true; };
+  (process.stdout as any).write = (s: any, ...rest: any[]) => (typeof s === 'string' ? (chunks.push(s), true) : orig(s, ...rest));
   try {
     await runWithStdin(
       JSON.stringify({ session_id: 'p1', prompt: 'how does pkce verification work' }),
@@ -543,6 +634,50 @@ test('tool, edit and stop hooks do nothing in a project with no graph', async ()
     await runWithStdin(JSON.stringify(footer), () => main('tool-savings'));
     assert.equal(readSession(e, 's1').savedTokens, 2181);
   } finally {
+    delete process.env.CLAUDE_PROJECT_DIR;
+  }
+});
+
+for (const prompt of [
+  '<task-notification><task-id>abc</task-id><status>completed</status></task-notification>',
+  '  \n<task-notification>Background analysis completed</task-notification>',
+]) {
+  test('prompt hook ignores a background task notification without retrieval or session writes', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'graft-notification-'));
+    const { stub, argsFile } = writeAskArgsStub(d);
+    const output: string[] = [];
+    const originalWrite = process.stdout.write;
+    process.stdout.write = ((chunk: unknown) => { output.push(String(chunk)); return true; }) as typeof process.stdout.write;
+    process.env.CLAUDE_PROJECT_DIR = d;
+    process.env.GRAFT_TEST_CLI = stub;
+    try {
+      await runWithStdin(JSON.stringify({ session_id: 'background', prompt }), () => main('prompt'));
+      assert.equal(existsSync(argsFile), false, 'machine notice must not invoke graft ask');
+      assert.equal(existsSync(join(d, 'graft', '.cache', 'session', 'background.json')), false);
+      assert.equal(output.join(''), '', 'machine notice must not inject retrieval guidance');
+    } finally {
+      process.stdout.write = originalWrite;
+      delete process.env.GRAFT_TEST_CLI;
+      delete process.env.CLAUDE_PROJECT_DIR;
+    }
+  });
+}
+
+test('prompt hook still retrieves a human query mentioning the notification tag later', async () => {
+  const d = indexedDir('graft-notification-human-');
+  const { stub, argsFile } = writeAskArgsStub(d);
+  const prompt = 'Explain how the <task-notification> tag is handled in this project';
+  process.env.CLAUDE_PROJECT_DIR = d;
+  process.env.GRAFT_TEST_CLI = stub;
+  try {
+    await runWithStdin(JSON.stringify({ session_id: 'human', prompt }), () => main('prompt'));
+    const args: string[] = JSON.parse(readFileSync(argsFile, 'utf8'));
+    // Part 6 sends the prompt on stdin (`ask -`), never in argv: the ask ran for it.
+    assert.ok(args[0] === 'ask' && args.includes('-'));
+    // Part 6 keeps a count, never the prompt (spec section 6).
+    assert.equal(readSession(d, 'human').promptAsks, 1);
+  } finally {
+    delete process.env.GRAFT_TEST_CLI;
     delete process.env.CLAUDE_PROJECT_DIR;
   }
 });
@@ -755,15 +890,12 @@ test('promptAskTimeout is derived from the installed hook budget', () => {
   const previous = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'graft-nouser-'));
   try {
-    // Written by a current `graft init`: seconds, the unit Claude Code reads.
-    assert.equal(promptAskTimeout(withSettings(8)), 6000);
-    assert.equal(promptAskTimeout(withSettings(15)), 13000);
-    // Never so small the child has no chance.
-    assert.equal(promptAskTimeout(withSettings(1)), 4000);
-    // Written by an init before 0.19, which used milliseconds (#283), and never
-    // rewritten since: still read as the budget it is.
+    // A repo wired before the budget was raised.
     assert.equal(promptAskTimeout(withSettings(8000)), 6000);
+    // A repo wired after.
     assert.equal(promptAskTimeout(withSettings(15000)), 13000);
+    // Never so small the child has no chance.
+    assert.equal(promptAskTimeout(withSettings(1000)), 4000);
 
     // Nothing readable: assume the conservative 8s budget the other hooks carry.
     assert.equal(promptAskTimeout(withSettings(undefined)), 6000);
@@ -901,7 +1033,7 @@ test('session-start reads INDEX.md from a GRAFT_DIR-relocated context dir', asyn
   process.env.GRAFT_DIR = 'elsewhere';
   const chunks: string[] = [];
   const orig = process.stdout.write.bind(process.stdout);
-  (process.stdout as any).write = (s: any) => { chunks.push(String(s)); return true; };
+  (process.stdout as any).write = (s: any, ...rest: any[]) => (typeof s === 'string' ? (chunks.push(s), true) : orig(s, ...rest));
   try {
     await runWithStdin('{}', () => main('session-start'));
   } finally {
@@ -910,4 +1042,56 @@ test('session-start reads INDEX.md from a GRAFT_DIR-relocated context dir', asyn
     delete process.env.GRAFT_DIR;
   }
   assert.match(chunks.join(''), /repo map \(relocated\)/, 'orientation was built from the relocated INDEX.md');
+});
+
+test('in a repo nobody set up, no hook writes a file', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'graft-unset-'));
+  spawnSync('git', ['init', '-q'], { cwd: d });
+  writeFileSync(join(d, 'a.ts'), 'export const a = 1;\n');
+  const saved = { TRAIL_HOME: process.env.TRAIL_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+  process.env.TRAIL_HOME = mkdtempSync(join(tmpdir(), 'graft-unset-home-'));
+  process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'graft-unset-config-'));
+  process.env.CLAUDE_PROJECT_DIR = d;
+  const write = process.stdout.write.bind(process.stdout);
+  const payload = {
+    session_id: 's1', tool_name: 'Bash', prompt: 'where is the value of a defined', source: 'startup',
+    tool_input: { command: 'graft ask a', file_path: join(d, 'a.ts') }, tool_response: { stdout: '[graft] tokens saved ≈ 2,181 (89%)' },
+  };
+  try {
+    for (const event of ['session-start', 'prompt', 'pre-edit', 'pre-bash', 'post-edit', 'post-edit-sync', 'tool-savings', 'post-bash-fail', 'stop', 'session-end', 'cursor-session-start', 'cursor-post-tool', 'cursor-mcp', 'cursor-session-end']) {
+      process.stdout.write = ((chunk: string | Uint8Array) => (typeof chunk === 'string' ? true : write(chunk))) as typeof process.stdout.write;
+      try {
+        await runWithStdin(JSON.stringify(payload), () => main(event));
+      } finally {
+        process.stdout.write = write;
+      }
+      assert.deepEqual(readdirSync(d).sort(), ['.git', 'a.ts'], `${event} wrote into the repo`);
+    }
+  } finally {
+    delete process.env.CLAUDE_PROJECT_DIR;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test('the prompt hook asks --no-refresh only where there is a map to read', async () => {
+  const seen: string[][] = [];
+  const bare = mkdtempSync(join(tmpdir(), 'graft-nomap-'));
+  mkdirSync(join(bare, '.trail'), { recursive: true });
+  writeFileSync(join(bare, '.trail', 'hook.cjs'), '// wired for trail, never built\n');
+  for (const d of [indexedDir('graft-hasmap-'), bare]) {
+    const { stub, argsFile } = writeAskArgsStub(d);
+    process.env.CLAUDE_PROJECT_DIR = d;
+    process.env.GRAFT_TEST_CLI = stub;
+    try {
+      await runWithStdin(JSON.stringify({ session_id: 'refresh', prompt: 'how does the backend handle auth' }), () => main('prompt'));
+      seen.push(JSON.parse(readFileSync(argsFile, 'utf8')));
+    } finally {
+      delete process.env.GRAFT_TEST_CLI;
+      delete process.env.CLAUDE_PROJECT_DIR;
+    }
+  }
+  assert.equal(seen[0]!.includes('--no-refresh'), true);
+  assert.equal(seen[1]!.includes('--no-refresh'), false, 'so a worktree is seeded and a trail repo gets its first build');
 });
