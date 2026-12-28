@@ -74,7 +74,10 @@ const homeEnv = { HOME: runHome, USERPROFILE: runHome };
 // Started from inside a coding agent, the run inherits that session's variables, and
 // tests about who is asking (a person, an agent, a script) read them as their own.
 const HOST_VARS = /^(?:CLAUDE|CODEX|CURSOR|COPILOT|CMUX|GRAFT|TRAIL)(?:_|CODE$)|^NODE_ENV$/;
-const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !HOST_VARS.test(k)));
+// CI_ENV_VARS in src/telemetry/gate.ts, less `CI`: a developer can have one of these set
+// for a tool of their own (JENKINS_URL), and the tests that unset `CI` don't know of it.
+const CI_VARS = new Set(["GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI", "TEAMCITY_VERSION", "JENKINS_URL", "TF_BUILD", "BUILD_NUMBER"]);
+const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !HOST_VARS.test(k) && !CI_VARS.has(k)));
 
 // A graft repo moves to trail when a session opens on a machine with the trail
 // command, so a contributor who has trail installed would see test repos move.
